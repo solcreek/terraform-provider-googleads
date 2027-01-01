@@ -83,6 +83,20 @@ func (c *Client) Validate(ctx context.Context, customer, query string) error {
 	return c.call(ctx, read, http.MethodPost, "customers/"+customer+"/googleAds:search", Object{"query": query, "validateOnly": true}, nil)
 }
 
+// GenerateRecommendations returns what Google suggests for a campaign that need not
+// exist yet. It changes nothing. The request is a GenerateRecommendationsRequest
+// without its customer; Google answers one that lacks data with no suggestion
+// rather than an error.
+func (c *Client) GenerateRecommendations(ctx context.Context, customer string, request Object) ([]Row, error) {
+	var out struct {
+		Recommendations []Row `json:"recommendations"`
+	}
+	if err := c.call(ctx, read, http.MethodPost, "customers/"+customer+"/recommendations:generate", request, &out); err != nil {
+		return nil, err
+	}
+	return out.Recommendations, nil
+}
+
 // SelectQuery returns the query that reads the named objects.
 func SelectQuery(resource, fields string, names ...string) string {
 	return fmt.Sprintf("SELECT %s FROM %s WHERE %s.resource_name IN ('%s')", fields, resource, resource, strings.Join(names, "', '"))

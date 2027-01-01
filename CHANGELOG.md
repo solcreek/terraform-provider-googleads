@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Go package `googleads`, the client that the provider uses, can be
   imported by other programs. `AuthError` tells a failure to sign in from one
   of the network. Nothing changes for users of the provider.
+- `Client.GenerateRecommendations` in that package: what Google suggests for a
+  campaign before it exists.
 
 ## [0.1.0] - 2027-01-01
 
