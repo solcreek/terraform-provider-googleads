@@ -77,7 +77,8 @@ func (e *APIError) hint() string {
 		return "The Google Cloud project that owns the service account or the OAuth client has Test access, which covers test " +
 			"accounts only. Apply for Explorer access on the Google Ads API Overview page of the Google Cloud console."
 	case e.has("authorizationError.DEVELOPER_TOKEN_NOT_APPROVED"):
-		return "The access level of the Google Cloud project that owns the credentials does not cover this method."
+		return "The Google Cloud project that owns the service account or the OAuth client has Explorer access, which does not " +
+			"cover this method. Apply for Basic access on the Google Ads API Overview page of the Google Cloud console."
 	case e.has("authorizationError.USER_PERMISSION_DENIED"):
 		return "Check that the service account or user has access to this Google Ads account. When the access comes from a " +
 			"manager account, set `login_customer_id` to the ID of that manager account."

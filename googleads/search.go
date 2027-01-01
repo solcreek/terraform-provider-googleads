@@ -5,6 +5,7 @@ package googleads
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strings"
@@ -60,14 +61,22 @@ func Camel(name string) string {
 
 // Search runs a query in the Google Ads Query Language and returns every row.
 func (c *Client) Search(ctx context.Context, customer, query string) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+"/googleAds:search", Object{"query": query})
+}
+
+// pages sends a request as often as it takes to get every page of its results.
+func (c *Client) pages(ctx context.Context, path string, request Object) ([]Row, error) {
 	rows := []Row{}
-	in := Object{"query": query}
+	in := maps.Clone(request)
+	if in == nil {
+		in = Object{}
+	}
 	for {
 		var out struct {
 			Results       []Row  `json:"results"`
 			NextPageToken string `json:"nextPageToken"`
 		}
-		if err := c.call(ctx, read, http.MethodPost, "customers/"+customer+"/googleAds:search", in, &out); err != nil {
+		if err := c.call(ctx, read, http.MethodPost, path, in, &out); err != nil {
 			return nil, err
 		}
 		rows = append(rows, out.Results...)
@@ -95,6 +104,20 @@ func (c *Client) GenerateRecommendations(ctx context.Context, customer string, r
 		return nil, err
 	}
 	return out.Recommendations, nil
+}
+
+// GenerateKeywordIdeas returns keywords with their search volumes, for a
+// GenerateKeywordIdeasRequest without its customer. The Google Cloud project needs
+// Basic access, and Google takes one request a second for each account.
+func (c *Client) GenerateKeywordIdeas(ctx context.Context, customer string, request Object) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+":generateKeywordIdeas", request)
+}
+
+// GenerateKeywordHistoricalMetrics returns the search volumes of given keywords, for
+// a GenerateKeywordHistoricalMetricsRequest without its customer. Google merges
+// keywords that it takes for the same. The limits of GenerateKeywordIdeas apply.
+func (c *Client) GenerateKeywordHistoricalMetrics(ctx context.Context, customer string, request Object) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+":generateKeywordHistoricalMetrics", request)
 }
 
 // SelectQuery returns the query that reads the named objects.

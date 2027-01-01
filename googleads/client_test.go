@@ -138,6 +138,7 @@ func TestErrorText(t *testing.T) {
 	}
 	for code, hint := range map[string]string{
 		"authorizationError.CLOUD_PROJECT_NOT_APPROVED_FOR_PRODUCTION": "Apply for Explorer access",
+		"authorizationError.DEVELOPER_TOKEN_NOT_APPROVED":              "Apply for Basic access",
 		"authorizationError.USER_PERMISSION_DENIED":                    "login_customer_id",
 		"authenticationError.NOT_ADS_USER":                             "Access and security",
 		"quotaError.RESOURCE_EXHAUSTED":                                "daily operations",
@@ -188,6 +189,9 @@ func TestReadOnly(t *testing.T) {
 	if _, err := c.GenerateRecommendations(t.Context(), "1", Object{}); err != nil {
 		t.Errorf("a suggestion failed: %v", err)
 	}
+	if _, err := c.GenerateKeywordIdeas(t.Context(), "1", nil); err != nil {
+		t.Errorf("keyword ideas failed: %v", err)
+	}
 }
 
 // TestRequests checks the requests themselves, and the paging of results.
@@ -201,6 +205,12 @@ func TestRequests(t *testing.T) {
 			t.Errorf("unexpected headers: %v", r.Header)
 		}
 		switch {
+		case strings.HasSuffix(r.URL.Path, ":generateKeywordIdeas") && !strings.Contains(string(body), "pageToken"):
+			_, _ = io.WriteString(w, `{"results":[{"text":"shoes","keywordIdeaMetrics":{"avgMonthlySearches":"90"}}],"nextPageToken":"more"}`)
+		case strings.HasSuffix(r.URL.Path, ":generateKeywordIdeas"):
+			_, _ = io.WriteString(w, `{"results":[{"text":"boots"}]}`)
+		case strings.HasSuffix(r.URL.Path, ":generateKeywordHistoricalMetrics"):
+			_, _ = io.WriteString(w, `{"results":[{"text":"shoes","keywordMetrics":{"competition":"LOW"}}]}`)
 		case strings.Contains(string(body), "pageToken"):
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"2"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":search"):
@@ -233,6 +243,18 @@ func TestRequests(t *testing.T) {
 	if err != nil || len(ideas) != 1 || ideas[0].Text("keyword_recommendation.keyword.text") != "shoes" {
 		t.Errorf("unexpected suggestions %v, error %v", ideas, err)
 	}
+	request := Object{"keywordSeed": Object{"keywords": []string{"shoes"}}}
+	planned, err := c.GenerateKeywordIdeas(t.Context(), "1", request)
+	if err != nil || len(planned) != 2 || planned[0].Text("keyword_idea_metrics.avg_monthly_searches") != "90" || planned[1].Text("text") != "boots" {
+		t.Errorf("unexpected ideas %v, error %v", planned, err)
+	}
+	if len(request) != 1 {
+		t.Errorf("the caller's request became %v", request)
+	}
+	volumes, err := c.GenerateKeywordHistoricalMetrics(t.Context(), "1", Object{"keywords": []string{"shoes"}})
+	if err != nil || len(volumes) != 1 || volumes[0].Text("keyword_metrics.competition") != "LOW" {
+		t.Errorf("unexpected volumes %v, error %v", volumes, err)
+	}
 	want := []string{
 		`POST /v26/customers/1/googleAds:search {"query":"q"}`,
 		`POST /v26/customers/1/googleAds:search {"pageToken":"next","query":"q"}`,
@@ -240,6 +262,9 @@ func TestRequests(t *testing.T) {
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"update":{"name":"y","resourceName":"customers/1/campaigns/2"},"updateMask":"name,end_date_time"}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"remove":"customers/1/campaigns/2"}]}`,
 		`POST /v26/customers/1/recommendations:generate {"recommendationTypes":["KEYWORD"]}`,
+		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]}}`,
+		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]},"pageToken":"more"}`,
+		`POST /v26/customers/1:generateKeywordHistoricalMetrics {"keywords":["shoes"]}`,
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got:\n%s\nexpected:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
