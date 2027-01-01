@@ -12,7 +12,7 @@ sitelinks. It supports both OpenTofu and Terraform, and uses version v26 of the 
 
 Use the full `registry.opentofu.org/solcreek/googleads` source address with either CLI.
 
-~> Early development. Nothing has been verified against a live account yet. Try it on a
+~> Early release. Nothing has been verified against a live account yet. Try it on a
 [test account](https://developers.google.com/google-ads/api/docs/best-practices/test-accounts) first: a mistake in a live
 account can cost money.
 

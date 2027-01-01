@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Not verified against a live account.
+## [0.1.0] - 2027-01-01
+
+First release. **Nothing in it has been verified against a live Google Ads
+account.** It follows the documentation of version v26 of the Google Ads API, and
+its tests check every request against the schema that Google publishes. Try it on
+a test account first.
 
 ### Added
 

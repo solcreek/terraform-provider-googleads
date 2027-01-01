@@ -22,7 +22,7 @@ Google Ads API over REST, and needs no developer token: Google ended those on
 > affiliated with, endorsed by, or supported by Google or HashiCorp.
 
 > [!WARNING]
-> **Early development. Nothing has been verified against a live account yet.** The
+> **Early release. Nothing has been verified against a live account yet.** The
 > provider follows Google's documentation, and its tests check every field against
 > the API schema that Google publishes, but an in-memory API cannot show how the
 > real one behaves. Try it on a
