@@ -20,7 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/solcreek/terraform-provider-googleads/internal/googleads"
+	"github.com/solcreek/terraform-provider-googleads/googleads"
 )
 
 // spec describes a resource. The Google Ads API treats all of them alike: a

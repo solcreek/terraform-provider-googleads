@@ -3,6 +3,8 @@
 // Package googleads is a small client for the REST interface of the Google Ads
 // API. Google publishes no Go client for it. The package owns retries, the order
 // of writes, the batching of reads and error messages.
+//
+// Other programs may import it. Its API can change in any release before v1.
 package googleads
 
 import (
@@ -185,7 +187,7 @@ func transportFailure(err error) *failure {
 		if token.ErrorDescription != "" {
 			s += ": " + token.ErrorDescription
 		}
-		return &failure{err: errors.New(s)}
+		return &failure{err: &AuthError{errors.New(s)}}
 	}
 	// A network error, or one from the credentials. Only the former may pass.
 	var network net.Error

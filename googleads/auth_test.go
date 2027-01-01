@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 func TestAuthConfigValidate(t *testing.T) {
@@ -94,6 +97,42 @@ func TestHTTPClient(t *testing.T) {
 	body := make([]byte, 100)
 	if n, _ := resp.Body.Read(body); string(body[:n]) != "Bearer secret" {
 		t.Errorf("sent %q", body[:n])
+	}
+}
+
+type failingTokens struct{ err error }
+
+func (f failingTokens) Token() (*oauth2.Token, error) { return nil, f.err }
+
+func TestAuthError(t *testing.T) {
+	t.Parallel()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	for name, tc := range map[string]struct {
+		tokens oauth2.TokenSource
+		auth   bool
+		text   string
+	}{
+		"refused token": {
+			failingTokens{&oauth2.RetrieveError{ErrorCode: "invalid_grant", ErrorDescription: "Bad Request"}}, true,
+			"Google refused to issue an access token (invalid_grant): Bad Request",
+		},
+		"refused impersonation": {
+			failingTokens{errors.New("impersonate: status code 403: denied")}, true,
+			`request to Google Ads failed: Post "` + closed.URL + `/v26/customers/1/googleAds:search": impersonate: status code 403: denied`,
+		},
+		"network": {oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "x"}), false, "connection refused"},
+	} {
+		c, err := NewForTesting(t.Context(), Config{}, closed.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.http = &http.Client{Transport: &oauth2.Transport{Source: tokenSource{tc.tokens}}}
+		_, err = c.Search(t.Context(), "1", "q")
+		var auth *AuthError
+		if errors.As(err, &auth) != tc.auth || err == nil || !strings.Contains(err.Error(), tc.text) {
+			t.Errorf("%s: unexpected error: %v", name, err)
+		}
 	}
 }
 

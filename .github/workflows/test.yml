@@ -59,7 +59,7 @@ jobs:
         with:
           tofu_version: '1.12.5'
           tofu_wrapper: false
-      - run: go test -race -count=1 -cover ./internal/googleads/
+      - run: go test -race -count=1 -cover ./googleads/
       - run: ./scripts/test-protocol.sh ${{ matrix.cli }}
 
   docs:

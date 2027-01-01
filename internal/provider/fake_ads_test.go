@@ -17,7 +17,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/solcreek/terraform-provider-googleads/internal/googleads"
+	"github.com/solcreek/terraform-provider-googleads/googleads"
 )
 
 // apiSchema is what Google publishes about the API; see scripts/update-api-schema.sh.
