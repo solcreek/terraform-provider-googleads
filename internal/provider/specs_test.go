@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/solcreek/terraform-provider-googleads/internal/googleads"
+	"github.com/solcreek/terraform-provider-googleads/googleads"
 )
 
 // TestSpecsMatchTheAPI compares every field of every resource with what Google

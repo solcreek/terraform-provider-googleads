@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -35,6 +36,29 @@ type AuthConfig struct {
 	ClientID     string
 	ClientSecret string
 	RefreshToken string
+}
+
+// AuthError is a failure to obtain credentials or an access token. Google Ads
+// was not asked.
+type AuthError struct{ Err error }
+
+func (e *AuthError) Error() string { return e.Err.Error() }
+func (e *AuthError) Unwrap() error { return e.Err }
+
+// Timeout keeps a timeout recognizable: url.Error asks only the error that it wraps.
+func (e *AuthError) Timeout() bool {
+	var t net.Error
+	return errors.As(e.Err, &t) && t.Timeout()
+}
+
+type tokenSource struct{ oauth2.TokenSource }
+
+func (s tokenSource) Token() (*oauth2.Token, error) {
+	t, err := s.TokenSource.Token()
+	if err != nil {
+		return nil, &AuthError{err}
+	}
+	return t, nil
 }
 
 // Validate rejects combinations in which one setting would silently be ignored.
@@ -76,22 +100,22 @@ func (a AuthConfig) httpClient(ctx context.Context) (*http.Client, error) {
 	case a.CredentialsFile != "":
 		data, err := os.ReadFile(a.CredentialsFile)
 		if err != nil {
-			return nil, fmt.Errorf("cannot read credentials_file: %w", err)
+			return nil, &AuthError{fmt.Errorf("cannot read credentials_file: %w", err)}
 		}
 		var kind struct {
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(data, &kind) != nil || kind.Type != "service_account" {
-			return nil, errors.New("credentials_file must contain a service account key; " +
-				"use Application Default Credentials for other credential types")
+			return nil, &AuthError{errors.New("credentials_file must contain a service account key; " +
+				"use Application Default Credentials for other credential types")}
 		}
 		cfg, err := google.JWTConfigFromJSON(data, Scope)
 		if err != nil {
-			return nil, errors.New("credentials_file holds an invalid service account key")
+			return nil, &AuthError{errors.New("credentials_file holds an invalid service account key")}
 		}
 		// The key file names the server that receives the signed assertion.
 		if cfg.TokenURL != "https://oauth2.googleapis.com/token" && cfg.TokenURL != "https://accounts.google.com/o/oauth2/token" {
-			return nil, errors.New("credentials_file names an unexpected token_uri")
+			return nil, &AuthError{errors.New("credentials_file names an unexpected token_uri")}
 		}
 		ts = cfg.TokenSource(ctx)
 
@@ -102,20 +126,20 @@ func (a AuthConfig) httpClient(ctx context.Context) (*http.Client, error) {
 			Scopes:          []string{Scope},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("cannot impersonate %s: %w", a.ImpersonateServiceAccount, err)
+			return nil, &AuthError{fmt.Errorf("cannot impersonate %s: %w", a.ImpersonateServiceAccount, err)}
 		}
 
 	default:
 		creds, err := google.FindDefaultCredentials(ctx, Scope)
 		if err != nil {
-			return nil, errors.New("no Application Default Credentials found; run `gcloud auth application-default login` " +
+			return nil, &AuthError{errors.New("no Application Default Credentials found; run `gcloud auth application-default login` " +
 				"with your own OAuth client, or configure impersonate_service_account, credentials_file, access_token, " +
-				"or client_id with client_secret and refresh_token")
+				"or client_id with client_secret and refresh_token")}
 		}
 		ts = creds.TokenSource
 	}
 	return &http.Client{
-		Transport: &oauth2.Transport{Source: oauth2.ReuseTokenSource(nil, ts)},
+		Transport: &oauth2.Transport{Source: tokenSource{oauth2.ReuseTokenSource(nil, ts)}},
 		Timeout:   requestTimeout,
 	}, nil
 }

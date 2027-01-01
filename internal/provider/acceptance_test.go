@@ -14,7 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 
-	"github.com/solcreek/terraform-provider-googleads/internal/googleads"
+	"github.com/solcreek/terraform-provider-googleads/googleads"
 )
 
 // accCustomer returns a client for the account that the acceptance tests may

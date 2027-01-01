@@ -14,7 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
-	"github.com/solcreek/terraform-provider-googleads/internal/googleads"
+	"github.com/solcreek/terraform-provider-googleads/googleads"
 )
 
 const budgetConfig = `

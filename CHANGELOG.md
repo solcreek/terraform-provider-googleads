@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Go package `googleads`, the client that the provider uses, can be
+  imported by other programs. `AuthError` tells a failure to sign in from one
+  of the network. Nothing changes for users of the provider.
+
 ## [0.1.0] - 2027-01-01
 
 First release. **Nothing in it has been verified against a live Google Ads
