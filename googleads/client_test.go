@@ -271,6 +271,36 @@ func TestRequests(t *testing.T) {
 	}
 }
 
+// TestPlannerPages: Google takes one planner request a second, and a caller that
+// gives up does not wait for the next page.
+func TestPlannerPages(t *testing.T) {
+	t.Parallel()
+	first, last := reply{status: 200, body: `{"results":[{"text":"a"}],"nextPageToken":"more"}`}, reply{status: 200, body: `{"results":[{"text":"b"}]}`}
+	for name, call := range map[string]func(*Client, context.Context) ([]Row, error){
+		"ideas": func(c *Client, ctx context.Context) ([]Row, error) { return c.GenerateKeywordIdeas(ctx, "1", nil) },
+		"volumes": func(c *Client, ctx context.Context) ([]Row, error) {
+			return c.GenerateKeywordHistoricalMetrics(ctx, "1", nil)
+		},
+	} {
+		c, _ := scripted(t, Config{}, first, last)
+		start := time.Now()
+		if rows, err := call(c, t.Context()); err != nil || len(rows) != 2 || time.Since(start) < time.Second {
+			t.Errorf("%s: %v, %v after %v", name, rows, err, time.Since(start))
+		}
+		c, n := scripted(t, Config{}, first)
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		if _, err := call(c, ctx); !errors.Is(err, context.DeadlineExceeded) || n.Load() != 1 {
+			t.Errorf("%s: %v after %d requests", name, err, n.Load())
+		}
+		cancel()
+	}
+	c, _ := scripted(t, Config{}, first, last)
+	start := time.Now()
+	if _, err := c.Search(t.Context(), "1", "q"); err != nil || time.Since(start) > 900*time.Millisecond {
+		t.Errorf("a query waited: %v, %v", time.Since(start), err)
+	}
+}
+
 // batchServer answers a query with a row for every name that it asks for,
 // except campaign 3.
 func batchServer(t *testing.T, queries *atomic.Int32) *Client {
