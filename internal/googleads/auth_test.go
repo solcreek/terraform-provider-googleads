@@ -3,17 +3,22 @@
 package googleads
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAuthConfigValidate(t *testing.T) {
@@ -89,5 +94,71 @@ func TestHTTPClient(t *testing.T) {
 	body := make([]byte, 100)
 	if n, _ := resp.Body.Read(body); string(body[:n]) != "Bearer secret" {
 		t.Errorf("sent %q", body[:n])
+	}
+}
+
+// TestDefaultCredentials goes through Google's authentication libraries, which
+// have no setting for another server: every connection ends at a local one. It
+// changes the default transport, so it does not run in parallel.
+func TestDefaultCredentials(t *testing.T) {
+	const account = "ads@example.iam.gserviceaccount.com"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		answer := map[string]any{}
+		switch r.Host + r.URL.Path {
+		case "oauth2.googleapis.com/token":
+			if !strings.Contains(string(body), "refresh_token=made-up") {
+				t.Errorf("unexpected token request: %s", body)
+			}
+			answer = map[string]any{"access_token": "own", "token_type": "Bearer", "expires_in": 3600}
+		case "iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + account + ":generateAccessToken":
+			if r.Header.Get("Authorization") != "Bearer own" || !strings.Contains(string(body), Scope) {
+				t.Errorf("unexpected impersonation request: %v %s", r.Header, body)
+			}
+			answer = map[string]any{"accessToken": "impersonated", "expireTime": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+		case "googleads.googleapis.com/":
+			answer["token"] = r.Header.Get("Authorization")
+		default:
+			t.Errorf("unexpected request to %s%s", r.Host, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	defer srv.Close()
+
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+		// The certificate of the test server is for example.com.
+		TLSClientConfig: &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com"},
+	}
+	name := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(name, []byte(`{"type":"authorized_user","client_id":"id","client_secret":"x","refresh_token":"made-up"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", name)
+
+	for want, cfg := range map[string]AuthConfig{"Bearer own": {}, "Bearer impersonated": {ImpersonateServiceAccount: account}} {
+		// Terraform ends the context of Configure before it uses the client.
+		ctx, cancel := context.WithCancel(t.Context())
+		h, err := cfg.httpClient(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := h.Get("https://googleads.googleapis.com/")
+		if err != nil {
+			t.Errorf("%s: %v", want, err)
+			continue
+		}
+		var got struct{ Token string }
+		err = json.NewDecoder(resp.Body).Decode(&got)
+		_ = resp.Body.Close()
+		if err != nil || got.Token != want {
+			t.Errorf("sent %q, expected %q (%v)", got.Token, want, err)
+		}
 	}
 }
