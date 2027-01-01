@@ -93,22 +93,22 @@ func (a AuthConfig) httpClient(ctx context.Context) (*http.Client, error) {
 	case a.CredentialsFile != "":
 		data, err := os.ReadFile(a.CredentialsFile)
 		if err != nil {
-			return nil, fmt.Errorf("cannot read credentials_file: %w", err)
+			return nil, &AuthError{fmt.Errorf("cannot read credentials_file: %w", err)}
 		}
 		var kind struct {
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(data, &kind) != nil || kind.Type != "service_account" {
-			return nil, errors.New("credentials_file must contain a service account key; " +
-				"use Application Default Credentials for other credential types")
+			return nil, &AuthError{errors.New("credentials_file must contain a service account key; " +
+				"use Application Default Credentials for other credential types")}
 		}
 		cfg, err := google.JWTConfigFromJSON(data, Scope)
 		if err != nil {
-			return nil, errors.New("credentials_file holds an invalid service account key")
+			return nil, &AuthError{errors.New("credentials_file holds an invalid service account key")}
 		}
 		// The key file names the server that receives the signed assertion.
 		if cfg.TokenURL != "https://oauth2.googleapis.com/token" && cfg.TokenURL != "https://accounts.google.com/o/oauth2/token" {
-			return nil, errors.New("credentials_file names an unexpected token_uri")
+			return nil, &AuthError{errors.New("credentials_file names an unexpected token_uri")}
 		}
 		ts = cfg.TokenSource(ctx)
 

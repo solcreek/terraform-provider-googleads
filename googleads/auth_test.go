@@ -20,8 +20,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/oauth2"
 )
 
 func TestAuthConfigValidate(t *testing.T) {
@@ -100,48 +98,110 @@ func TestHTTPClient(t *testing.T) {
 	}
 }
 
-type failingTokens struct{ err error }
+// serveGoogle sends every connection of the default transport to a local server:
+// Google's authentication libraries have no setting for another one. A test that
+// uses it does not run in parallel.
+func serveGoogle(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
+	original := http.DefaultTransport
+	t.Cleanup(func() {
+		http.DefaultTransport = original
+		srv.Close()
+	})
+	http.DefaultTransport = &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+		// The certificate of the test server is for example.com.
+		TLSClientConfig: &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com"},
+	}
+	name := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(name, []byte(`{"type":"authorized_user","client_id":"id","client_secret":"x","refresh_token":"made-up"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", name)
+	return srv
+}
 
-func (f failingTokens) Token() (*oauth2.Token, error) { return nil, f.err }
-
-func TestAuthError(t *testing.T) {
+func TestKeyFileAuthErrors(t *testing.T) {
 	t.Parallel()
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
-	for name, tc := range map[string]struct {
-		tokens oauth2.TokenSource
-		auth   bool
-		text   string
-	}{
-		"refused token": {
-			failingTokens{&oauth2.RetrieveError{ErrorCode: "invalid_grant", ErrorDescription: "Bad Request"}}, true,
-			"Google refused to issue an access token (invalid_grant): Bad Request",
-		},
-		"refused impersonation": {
-			failingTokens{errors.New("impersonate: status code 403: denied")}, true,
-			`request to Google Ads failed: Post "` + closed.URL + `/v26/customers/1/googleAds:search": impersonate: status code 403: denied`,
-		},
-		"network": {oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "x"}), false, "connection refused"},
-	} {
-		c, err := NewForTesting(t.Context(), Config{}, closed.URL)
-		if err != nil {
+	file := func(body string) string {
+		name := filepath.Join(t.TempDir(), "key.json")
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		c.http = &http.Client{Transport: &oauth2.Transport{Source: tokenSource{tc.tokens}}}
-		_, err = c.Search(t.Context(), "1", "q")
+		return name
+	}
+	for text, name := range map[string]string{
+		"cannot read credentials_file":   filepath.Join(t.TempDir(), "missing"),
+		"must contain a service account": file(`{"type":"authorized_user"}`),
+		"invalid service account key":    file(`{"type":"service_account","client_email":1}`),
+		"unexpected token_uri":           writeKey(t, "https://example.com/token"),
+	} {
+		_, err := New(t.Context(), Config{Auth: AuthConfig{CredentialsFile: name}})
 		var auth *AuthError
-		if errors.As(err, &auth) != tc.auth || err == nil || !strings.Contains(err.Error(), tc.text) {
-			t.Errorf("%s: unexpected error: %v", name, err)
+		if !errors.As(err, &auth) || !strings.Contains(err.Error(), text) {
+			t.Errorf("%s: unexpected error: %v", text, err)
 		}
 	}
 }
 
-// TestDefaultCredentials goes through Google's authentication libraries, which
-// have no setting for another server: every connection ends at a local one. It
-// changes the default transport, so it does not run in parallel.
+func TestMissingDefaultCredentials(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing"))
+	_, err := New(t.Context(), Config{})
+	var auth *AuthError
+	if !errors.As(err, &auth) || !strings.Contains(err.Error(), "no Application Default Credentials") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestTokenAuthErrors(t *testing.T) {
+	const account = "ads@example.iam.gserviceaccount.com"
+	refuseOwn := true
+	srv := serveGoogle(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Host == "iamcredentials.googleapis.com":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "denied")
+		case r.Host == "oauth2.googleapis.com" && !refuseOwn:
+			_, _ = io.WriteString(w, `{"access_token":"own","token_type":"Bearer","expires_in":3600}`)
+		case r.Host == "oauth2.googleapis.com":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Bad Request"}`)
+		default:
+			t.Errorf("unexpected request to %s%s", r.Host, r.URL.Path)
+		}
+	})
+	search := func(cfg AuthConfig) (waits int, err error) {
+		c, err := New(t.Context(), Config{Auth: cfg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.wait = func(context.Context, time.Duration) error { waits++; return nil }
+		_, err = c.Search(t.Context(), "1", "q")
+		return waits, err
+	}
+	check := func(name string, cfg AuthConfig, text string, isAuth bool, retries int) {
+		t.Helper()
+		waits, err := search(cfg)
+		var auth *AuthError
+		if err == nil || errors.As(err, &auth) != isAuth || !strings.Contains(err.Error(), text) || waits != retries {
+			t.Errorf("%s: %d retries, unexpected error: %v", name, waits, err)
+		}
+	}
+	check("refused token", AuthConfig{}, "Google refused to issue an access token (invalid_grant): Bad Request", true, 0)
+	refuseOwn = false
+	check("refused impersonation", AuthConfig{ImpersonateServiceAccount: account}, "impersonate: status code 403: denied", true, 0)
+	srv.Close()
+	check("no network", AuthConfig{AccessToken: "x"}, "request to Google Ads failed", false, 6)
+	check("no network for the token", AuthConfig{}, "request to Google Ads failed", true, 6)
+}
+
 func TestDefaultCredentials(t *testing.T) {
 	const account = "ads@example.iam.gserviceaccount.com"
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveGoogle(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		answer := map[string]any{}
 		switch r.Host + r.URL.Path {
@@ -162,23 +222,7 @@ func TestDefaultCredentials(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(answer)
-	}))
-	defer srv.Close()
-
-	original := http.DefaultTransport
-	defer func() { http.DefaultTransport = original }()
-	http.DefaultTransport = &http.Transport{
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
-		},
-		// The certificate of the test server is for example.com.
-		TLSClientConfig: &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com"},
-	}
-	name := filepath.Join(t.TempDir(), "adc.json")
-	if err := os.WriteFile(name, []byte(`{"type":"authorized_user","client_id":"id","client_secret":"x","refresh_token":"made-up"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", name)
+	})
 
 	for want, cfg := range map[string]AuthConfig{"Bearer own": {}, "Bearer impersonated": {ImpersonateServiceAccount: account}} {
 		// Terraform ends the context of Configure before it uses the client.
