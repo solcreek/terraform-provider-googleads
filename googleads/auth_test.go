@@ -199,6 +199,27 @@ func TestTokenAuthErrors(t *testing.T) {
 	check("no network for the token", AuthConfig{}, "request to Google Ads failed", true, 6)
 }
 
+// A timeout while Google issues the token passes like any other: reads are sent again.
+func TestTokenTimeout(t *testing.T) {
+	serveGoogle(t, func(_ http.ResponseWriter, r *http.Request) {
+		// The server notices that the client has left only once it has read the body.
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	})
+	http.DefaultTransport.(*http.Transport).ResponseHeaderTimeout = 20 * time.Millisecond
+	c, err := New(t.Context(), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := 0
+	c.wait = func(context.Context, time.Duration) error { waits++; return nil }
+	_, err = c.Search(t.Context(), "1", "q")
+	var auth *AuthError
+	if !errors.As(err, &auth) || waits != 6 {
+		t.Errorf("%d retries, unexpected error: %v", waits, err)
+	}
+}
+
 func TestDefaultCredentials(t *testing.T) {
 	const account = "ads@example.iam.gserviceaccount.com"
 	serveGoogle(t, func(w http.ResponseWriter, r *http.Request) {
