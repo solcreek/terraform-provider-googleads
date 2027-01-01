@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package googleads
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type reply struct {
+	status int
+	body   string
+	header http.Header
+}
+
+const ok = `{"results":[{"resourceName":"customers/1/campaigns/2"}]}`
+
+func failureBody(code, details string) string {
+	group, name, _ := strings.Cut(code, ".")
+	return fmt.Sprintf(`{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT","details":[{
+		"@type":"type.googleapis.com/google.ads.googleads.v26.errors.GoogleAdsFailure","requestId":"abc",
+		"errors":[{"errorCode":{%q:%q},"message":"It failed.",%s "location":{"fieldPathElements":[
+			{"fieldName":"operations","index":0},{"fieldName":"create"},{"fieldName":"ad"},{"fieldName":"headlines","index":2}]}}]}]}}`, group, name, details)
+}
+
+// scripted serves the replies in turn, the last one for ever, and returns a
+// client and the number of requests.
+func scripted(t *testing.T, cfg Config, replies ...reply) (*Client, *atomic.Int32) {
+	t.Helper()
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		r := replies[min(int(n.Add(1)), len(replies))-1]
+		for k, v := range r.header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(r.status)
+		_, _ = io.WriteString(w, r.body)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewForTesting(t.Context(), cfg, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, &n
+}
+
+func TestRetries(t *testing.T) {
+	t.Parallel()
+	good := reply{status: 200, body: ok}
+	bad := func(status int, code string) reply { return reply{status: status, body: failureBody(code, "")} }
+	longDelay := reply{status: 429, body: failureBody("quotaError.RESOURCE_TEMPORARILY_EXHAUSTED", `"details":{"quotaErrorDetails":{"retryDelay":"3600s"}},`)}
+	for name, tc := range map[string]struct {
+		first          reply
+		creates, other int32 // requests for a create, and for a read or an update
+	}{
+		"unavailable":             {reply{status: 503}, 1, 2},
+		"transient":               {bad(500, "internalError.TRANSIENT_ERROR"), 1, 2},
+		"rate limit":              {bad(429, "quotaError.RESOURCE_TEMPORARILY_EXHAUSTED"), 2, 2},
+		"concurrent modification": {bad(400, "databaseError.CONCURRENT_MODIFICATION"), 2, 2},
+		"daily quota":             {bad(429, "quotaError.RESOURCE_EXHAUSTED"), 1, 1},
+		"long delay":              {longDelay, 1, 1},
+		"invalid":                 {bad(400, "fieldError.REQUIRED"), 1, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for kind, call := range map[string]func(*Client) error{
+				"create": func(c *Client) error {
+					_, err := c.Create(t.Context(), "1", "campaigns", Object{})
+					return err
+				},
+				"update": func(c *Client) error {
+					return c.Update(t.Context(), "customers/1/campaigns/2", Object{"name": "x"}, []string{"name"})
+				},
+				"search": func(c *Client) error {
+					_, err := c.Search(t.Context(), "1", "SELECT customer.id FROM customer")
+					return err
+				},
+			} {
+				want := tc.other
+				if kind == "create" {
+					want = tc.creates
+				}
+				c, n := scripted(t, Config{}, tc.first, good)
+				if err := call(c); (err == nil) != (want == 2) {
+					t.Errorf("%s: unexpected result: %v", kind, err)
+				}
+				if n.Load() != want {
+					t.Errorf("%s: %d requests, expected %d", kind, n.Load(), want)
+				}
+			}
+		})
+	}
+	t.Run("gives up", func(t *testing.T) {
+		t.Parallel()
+		c, n := scripted(t, Config{}, reply{status: 503})
+		if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err == nil || n.Load() != 7 {
+			t.Errorf("%d requests, error %v", n.Load(), err)
+		}
+	})
+}
+
+// TestAmbiguousCreate: after a 5xx the object may exist.
+func TestAmbiguousCreate(t *testing.T) {
+	t.Parallel()
+	c, _ := scripted(t, Config{}, reply{status: 502})
+	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || !strings.Contains(err.Error(), "may have been created") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	c, _ = scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
+	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || strings.Contains(err.Error(), "may have been created") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestErrorText(t *testing.T) {
+	t.Parallel()
+	c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody("policyFindingError.POLICY_FINDING",
+		`"trigger":{"stringValue":"cheap pills"},"details":{"policyFindingDetails":{"policyTopicEntries":[{"topic":"HEALTH"}]}},`)})
+	_, err := c.Create(t.Context(), "1", "adGroupAds", Object{})
+	want := "Google Ads answered HTTP 400 (INVALID_ARGUMENT)\n" +
+		"- `ad.headlines[2]`: It failed. Value: \"cheap pills\". Policy topics: HEALTH. (policyFindingError.POLICY_FINDING)\n\nRequest ID: abc"
+	if err == nil || err.Error() != want {
+		t.Errorf("got:\n%v\nexpected:\n%s", err, want)
+	}
+	var api *APIError
+	if !errors.As(err, &api) || api.Details[0].Code != "policyFindingError.POLICY_FINDING" {
+		t.Errorf("unexpected error: %#v", err)
+	}
+	for code, hint := range map[string]string{
+		"authorizationError.CLOUD_PROJECT_NOT_APPROVED_FOR_PRODUCTION": "Apply for Explorer access",
+		"authorizationError.USER_PERMISSION_DENIED":                    "login_customer_id",
+		"authenticationError.NOT_ADS_USER":                             "Access and security",
+		"quotaError.RESOURCE_EXHAUSTED":                                "daily operations",
+	} {
+		c, _ := scripted(t, Config{}, reply{status: 403, body: failureBody(code, "")})
+		if _, err := c.AccessibleCustomers(t.Context()); err == nil || !strings.Contains(err.Error(), hint) {
+			t.Errorf("%s: no hint in %v", code, err)
+		}
+	}
+	// A page of HTML from a proxy is no reason to fail in another way.
+	c, _ = scripted(t, Config{}, reply{status: 404, body: "<html>"})
+	if _, err := c.AccessibleCustomers(t.Context()); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestRemoveOfGoneObject(t *testing.T) {
+	t.Parallel()
+	for _, code := range []string{"mutateError.RESOURCE_NOT_FOUND", "contextError.OPERATION_NOT_PERMITTED_FOR_REMOVED_RESOURCE"} {
+		c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody(code, "")})
+		if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err != nil {
+			t.Errorf("%s: %v", code, err)
+		}
+	}
+	c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody("campaignBudgetError.CAMPAIGN_BUDGET_IN_USE", "")})
+	if err := c.Remove(t.Context(), "customers/1/campaignBudgets/2"); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	t.Parallel()
+	c, n := scripted(t, Config{ReadOnly: true}, reply{status: 200, body: ok})
+	_, create := c.Create(t.Context(), "1", "campaigns", Object{})
+	update := c.Update(t.Context(), "customers/1/campaigns/2", Object{}, []string{"name"})
+	remove := c.Remove(t.Context(), "customers/1/campaigns/2")
+	for _, err := range []error{create, update, remove} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if n.Load() != 0 {
+		t.Errorf("sent %d requests", n.Load())
+	}
+	if _, err := c.Search(t.Context(), "1", "q"); err != nil {
+		t.Errorf("a read failed: %v", err)
+	}
+}
+
+// TestRequests checks the requests themselves, and the paging of results.
+func TestRequests(t *testing.T) {
+	t.Parallel()
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.Path+" "+string(body))
+		if r.Header.Get("login-customer-id") != "9" || r.Header.Get("User-Agent") != "test" || r.Header.Get("developer-token") != "" {
+			t.Errorf("unexpected headers: %v", r.Header)
+		}
+		switch {
+		case strings.Contains(string(body), "pageToken"):
+			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"2"}}]}`)
+		case strings.HasSuffix(r.URL.Path, ":search"):
+			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"1","networkSettings":{"targetGoogleSearch":true}}}],"nextPageToken":"next"}`)
+		default:
+			_, _ = io.WriteString(w, ok)
+		}
+	}))
+	defer srv.Close()
+	c, err := NewForTesting(t.Context(), Config{LoginCustomerID: "9", UserAgent: "test"}, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Search(t.Context(), "1", "q")
+	if err != nil || len(rows) != 2 || rows[1].Text("campaign.id") != "2" || rows[0].Value("campaign.network_settings.target_google_search") != true {
+		t.Errorf("unexpected rows %v, error %v", rows, err)
+	}
+	if name, err := c.Create(t.Context(), "1", "campaigns", Object{"name": "x"}); err != nil || name != "customers/1/campaigns/2" {
+		t.Errorf("unexpected name %q, error %v", name, err)
+	}
+	if err := c.Update(t.Context(), "customers/1/campaigns/2", Object{"name": "y"}, []string{"name", "end_date_time"}); err != nil {
+		t.Error(err)
+	}
+	if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err != nil {
+		t.Error(err)
+	}
+	want := []string{
+		`POST /v26/customers/1/googleAds:search {"query":"q"}`,
+		`POST /v26/customers/1/googleAds:search {"pageToken":"next","query":"q"}`,
+		`POST /v26/customers/1/campaigns:mutate {"operations":[{"create":{"name":"x"}}]}`,
+		`POST /v26/customers/1/campaigns:mutate {"operations":[{"update":{"name":"y","resourceName":"customers/1/campaigns/2"},"updateMask":"name,end_date_time"}]}`,
+		`POST /v26/customers/1/campaigns:mutate {"operations":[{"remove":"customers/1/campaigns/2"}]}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got:\n%s\nexpected:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// batchServer answers a query with a row for every name that it asks for,
+// except campaign 3.
+func batchServer(t *testing.T, queries *atomic.Int32) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		var in struct{ Query string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		_, list, _ := strings.Cut(in.Query, " IN ('")
+		rows := []Object{}
+		for name := range strings.SplitSeq(strings.TrimSuffix(list, "')"), "', '") {
+			if !strings.HasSuffix(name, "/3") {
+				rows = append(rows, Object{"campaign": Object{"resourceName": name}})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(Object{"results": rows})
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewForTesting(t.Context(), Config{}, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.reads.window = 100 * time.Millisecond
+	return c
+}
+
+func TestGetSharesQueries(t *testing.T) {
+	t.Parallel()
+	var queries atomic.Int32
+	c := batchServer(t, &queries)
+	get := func(ctx context.Context, i int) (Row, error) {
+		return c.Get(ctx, "campaign", "campaign.resource_name", fmt.Sprintf("customers/1/campaigns/%d", i))
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range maxBatch + 10 {
+		wg.Go(func() {
+			ctx := t.Context()
+			if i == 0 {
+				ctx = cancelled // one that gives up does not harm the others
+				time.AfterFunc(10*time.Millisecond, cancel)
+			}
+			row, err := get(ctx, i)
+			switch {
+			case i == 0:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("unexpected error: %v", err)
+				}
+			case err != nil:
+				t.Errorf("%d: %v", i, err)
+			case i == 3:
+				if row != nil {
+					t.Errorf("unexpected row: %v", row)
+				}
+			case row.Text("campaign.resource_name") != fmt.Sprintf("customers/1/campaigns/%d", i):
+				t.Errorf("%d: the row of another object: %v", i, row)
+			}
+		})
+	}
+	wg.Wait()
+	if n := queries.Load(); n != 2 { // one that is full, and one for the rest
+		t.Errorf("%d queries", n)
+	}
+	if _, err := c.Get(t.Context(), "campaign", "x", "nonsense' OR"); err == nil {
+		t.Error("an invalid name reached a query")
+	}
+}
+
+// TestWritesAreSerialized: concurrent writes to one account can fail.
+func TestWritesAreSerialized(t *testing.T) {
+	t.Parallel()
+	var active, most atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		most.Store(max(most.Load(), active.Add(1)))
+		time.Sleep(5 * time.Millisecond)
+		active.Add(-1)
+		_, _ = io.WriteString(w, ok)
+	}))
+	defer srv.Close()
+	c, _ := NewForTesting(t.Context(), Config{}, srv.URL)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if most.Load() != 1 {
+		t.Errorf("%d writes at a time", most.Load())
+	}
+}
+
+func TestNames(t *testing.T) {
+	t.Parallel()
+	customer, collection, id, err := SplitName("customers/1234567890/campaignAssets/1~2~SITELINK")
+	if err != nil || customer != "1234567890" || collection != "campaignAssets" || id != "1~2~SITELINK" {
+		t.Errorf("got %q %q %q %v", customer, collection, id, err)
+	}
+	for _, name := range []string{"", "campaigns/1", "customers/1/campaigns", "customers/1/campaigns/1/2", "customers/1/campaigns/1'"} {
+		if _, _, _, err := SplitName(name); err == nil {
+			t.Errorf("%q is accepted", name)
+		}
+	}
+	if got := Camel("maximize_conversions") + Camel("name") + Camel("description1"); got != "maximizeConversionsnamedescription1" {
+		t.Error(got)
+	}
+}
