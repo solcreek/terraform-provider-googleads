@@ -5,6 +5,7 @@ package googleads
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strings"
@@ -60,14 +61,28 @@ func Camel(name string) string {
 
 // Search runs a query in the Google Ads Query Language and returns every row.
 func (c *Client) Search(ctx context.Context, customer, query string) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+"/googleAds:search", Object{"query": query}, 0)
+}
+
+// plannerPause keeps to the one request a second that Google takes from the keyword
+// planner for each account. It refuses more with the error for a used-up daily quota,
+// which is not worth a retry, and the pages before it would be lost.
+const plannerPause = time.Second
+
+// pages sends a request as often as it takes to get every page of its results, with
+// a pause in between.
+func (c *Client) pages(ctx context.Context, path string, request Object, pause time.Duration) ([]Row, error) {
 	rows := []Row{}
-	in := Object{"query": query}
+	in := maps.Clone(request)
+	if in == nil {
+		in = Object{}
+	}
 	for {
 		var out struct {
 			Results       []Row  `json:"results"`
 			NextPageToken string `json:"nextPageToken"`
 		}
-		if err := c.call(ctx, read, http.MethodPost, "customers/"+customer+"/googleAds:search", in, &out); err != nil {
+		if err := c.call(ctx, read, http.MethodPost, path, in, &out); err != nil {
 			return nil, err
 		}
 		rows = append(rows, out.Results...)
@@ -75,6 +90,11 @@ func (c *Client) Search(ctx context.Context, customer, query string) ([]Row, err
 			return rows, nil
 		}
 		in["pageToken"] = out.NextPageToken
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -95,6 +115,21 @@ func (c *Client) GenerateRecommendations(ctx context.Context, customer string, r
 		return nil, err
 	}
 	return out.Recommendations, nil
+}
+
+// GenerateKeywordIdeas returns keywords with their search volumes, for a
+// GenerateKeywordIdeasRequest without its customer. The Google Cloud project needs
+// Basic access, and Google takes one request a second for each account: the pages of
+// one call keep to that, separate calls are up to the caller.
+func (c *Client) GenerateKeywordIdeas(ctx context.Context, customer string, request Object) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+":generateKeywordIdeas", request, plannerPause)
+}
+
+// GenerateKeywordHistoricalMetrics returns the search volumes of given keywords, for
+// a GenerateKeywordHistoricalMetricsRequest without its customer. Google merges
+// keywords that it takes for the same. The limits of GenerateKeywordIdeas apply.
+func (c *Client) GenerateKeywordHistoricalMetrics(ctx context.Context, customer string, request Object) ([]Row, error) {
+	return c.pages(ctx, "customers/"+customer+":generateKeywordHistoricalMetrics", request, plannerPause)
 }
 
 // SelectQuery returns the query that reads the named objects.

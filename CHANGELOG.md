@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the network. Nothing changes for users of the provider.
 - `Client.GenerateRecommendations` in that package: what Google suggests for a
   campaign before it exists.
+- `Client.GenerateKeywordIdeas` and `Client.GenerateKeywordHistoricalMetrics` in
+  that package: keywords and their search volumes. They need Basic access.
+
+### Changed
+
+- The error for a method that Explorer access does not cover says so, and where to
+  apply for Basic access.
 
 ## [0.1.0] - 2027-01-01
 
