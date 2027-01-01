@@ -185,6 +185,9 @@ func TestReadOnly(t *testing.T) {
 	if _, err := c.Search(t.Context(), "1", "q"); err != nil {
 		t.Errorf("a read failed: %v", err)
 	}
+	if _, err := c.GenerateRecommendations(t.Context(), "1", Object{}); err != nil {
+		t.Errorf("a suggestion failed: %v", err)
+	}
 }
 
 // TestRequests checks the requests themselves, and the paging of results.
@@ -202,6 +205,8 @@ func TestRequests(t *testing.T) {
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"2"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":search"):
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"1","networkSettings":{"targetGoogleSearch":true}}}],"nextPageToken":"next"}`)
+		case strings.HasSuffix(r.URL.Path, ":generate"):
+			_, _ = io.WriteString(w, `{"recommendations":[{"type":"KEYWORD","keywordRecommendation":{"keyword":{"text":"shoes"}}}]}`)
 		default:
 			_, _ = io.WriteString(w, ok)
 		}
@@ -224,12 +229,17 @@ func TestRequests(t *testing.T) {
 	if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err != nil {
 		t.Error(err)
 	}
+	ideas, err := c.GenerateRecommendations(t.Context(), "1", Object{"recommendationTypes": []string{"KEYWORD"}})
+	if err != nil || len(ideas) != 1 || ideas[0].Text("keyword_recommendation.keyword.text") != "shoes" {
+		t.Errorf("unexpected suggestions %v, error %v", ideas, err)
+	}
 	want := []string{
 		`POST /v26/customers/1/googleAds:search {"query":"q"}`,
 		`POST /v26/customers/1/googleAds:search {"pageToken":"next","query":"q"}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"create":{"name":"x"}}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"update":{"name":"y","resourceName":"customers/1/campaigns/2"},"updateMask":"name,end_date_time"}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"remove":"customers/1/campaigns/2"}]}`,
+		`POST /v26/customers/1/recommendations:generate {"recommendationTypes":["KEYWORD"]}`,
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got:\n%s\nexpected:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
