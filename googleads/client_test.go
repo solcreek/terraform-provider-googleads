@@ -78,6 +78,14 @@ func TestRetries(t *testing.T) {
 					_, err := c.Create(t.Context(), "1", "campaigns", Object{})
 					return err
 				},
+				"together": func(c *Client) error {
+					_, err := c.MutateTogether(t.Context(), "1", nil, false)
+					return err
+				},
+				"check": func(c *Client) error {
+					_, err := c.MutateTogether(t.Context(), "1", nil, true)
+					return err
+				},
 				"update": func(c *Client) error {
 					return c.Update(t.Context(), "customers/1/campaigns/2", Object{"name": "x"}, []string{"name"})
 				},
@@ -87,7 +95,7 @@ func TestRetries(t *testing.T) {
 				},
 			} {
 				want := tc.other
-				if kind == "create" {
+				if kind == "create" || kind == "together" {
 					want = tc.creates
 				}
 				c, n := scripted(t, Config{}, tc.first, good)
@@ -119,6 +127,12 @@ func TestAmbiguousCreate(t *testing.T) {
 	c, _ = scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
 	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || strings.Contains(err.Error(), "may have been created") {
 		t.Errorf("unexpected error: %v", err)
+	}
+	for validateOnly, want := range map[bool]bool{false: true, true: false} {
+		c, _ = scripted(t, Config{}, reply{status: 502})
+		if _, err := c.MutateTogether(t.Context(), "1", nil, validateOnly); err == nil || strings.Contains(err.Error(), "may have made the changes") != want {
+			t.Errorf("validateOnly %v: unexpected error: %v", validateOnly, err)
+		}
 	}
 }
 
@@ -175,7 +189,8 @@ func TestReadOnly(t *testing.T) {
 	_, create := c.Create(t.Context(), "1", "campaigns", Object{})
 	update := c.Update(t.Context(), "customers/1/campaigns/2", Object{}, []string{"name"})
 	remove := c.Remove(t.Context(), "customers/1/campaigns/2")
-	for _, err := range []error{create, update, remove} {
+	_, together := c.MutateTogether(t.Context(), "1", nil, false)
+	for _, err := range []error{create, update, remove, together} {
 		if !errors.Is(err, ErrReadOnly) {
 			t.Errorf("unexpected error: %v", err)
 		}
@@ -185,6 +200,9 @@ func TestReadOnly(t *testing.T) {
 	}
 	if _, err := c.Search(t.Context(), "1", "q"); err != nil {
 		t.Errorf("a read failed: %v", err)
+	}
+	if _, err := c.MutateTogether(t.Context(), "1", nil, true); err != nil {
+		t.Errorf("a check failed: %v", err)
 	}
 	if _, err := c.GenerateRecommendations(t.Context(), "1", Object{}); err != nil {
 		t.Errorf("a suggestion failed: %v", err)
@@ -215,6 +233,11 @@ func TestRequests(t *testing.T) {
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"2"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":search"):
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"1","networkSettings":{"targetGoogleSearch":true}}}],"nextPageToken":"next"}`)
+		case strings.HasSuffix(r.URL.Path, "googleAds:mutate") && strings.Contains(string(body), "validateOnly"):
+			_, _ = io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "googleAds:mutate"):
+			_, _ = io.WriteString(w, `{"mutateOperationResponses":[{"campaignBudgetResult":{"resourceName":"customers/1/campaignBudgets/5"}},`+
+				`{"campaignResult":{"resourceName":"customers/1/campaigns/6"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":generate"):
 			_, _ = io.WriteString(w, `{"recommendations":[{"type":"KEYWORD","keywordRecommendation":{"keyword":{"text":"shoes"}}}]}`)
 		default:
@@ -239,6 +262,17 @@ func TestRequests(t *testing.T) {
 	if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err != nil {
 		t.Error(err)
 	}
+	both := []Object{{"campaignBudgetOperation": Object{"create": Object{"name": "b"}}}, {"campaignOperation": Object{"create": Object{"name": "c"}}}}
+	names, err := c.MutateTogether(t.Context(), "1", both, false)
+	if err != nil || strings.Join(names, " ") != "customers/1/campaignBudgets/5 customers/1/campaigns/6" {
+		t.Errorf("unexpected names %v, error %v", names, err)
+	}
+	if names, err := c.MutateTogether(t.Context(), "1", both[:1], true); err != nil || names != nil {
+		t.Errorf("unexpected names %v, error %v", names, err)
+	}
+	if _, err := c.MutateTogether(t.Context(), "1", both[:1], false); err == nil || !strings.Contains(err.Error(), "names 2 changed objects, and 1 were sent") {
+		t.Errorf("unexpected error: %v", err)
+	}
 	ideas, err := c.GenerateRecommendations(t.Context(), "1", Object{"recommendationTypes": []string{"KEYWORD"}})
 	if err != nil || len(ideas) != 1 || ideas[0].Text("keyword_recommendation.keyword.text") != "shoes" {
 		t.Errorf("unexpected suggestions %v, error %v", ideas, err)
@@ -261,6 +295,9 @@ func TestRequests(t *testing.T) {
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"create":{"name":"x"}}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"update":{"name":"y","resourceName":"customers/1/campaigns/2"},"updateMask":"name,end_date_time"}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"remove":"customers/1/campaigns/2"}]}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}},{"campaignOperation":{"create":{"name":"c"}}}]}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}}],"validateOnly":true}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}}]}`,
 		`POST /v26/customers/1/recommendations:generate {"recommendationTypes":["KEYWORD"]}`,
 		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]}}`,
 		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]},"pageToken":"more"}`,

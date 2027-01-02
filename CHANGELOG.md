@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   campaign before it exists.
 - `Client.GenerateKeywordIdeas` and `Client.GenerateKeywordHistoricalMetrics` in
   that package: keywords and their search volumes. They need Basic access.
+- `Client.MutateTogether` in that package: several changes in one request, all
+  of them or none, or only a check by Google that they would work.
 
 ### Changed
 

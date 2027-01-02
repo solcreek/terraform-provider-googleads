@@ -17,6 +17,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,8 @@ const (
 	// A create is repeated only when Google certainly refused it: after a 5xx or
 	// a network error it may have taken effect.
 	create
+	// The same for a request with several changes.
+	together
 )
 
 func (c *Client) call(ctx context.Context, kind callKind, method, path string, in, out any) error {
@@ -133,11 +136,14 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		again := f.refused || (f.transient && kind != create)
+		again := f.refused || (f.transient && kind != create && kind != together)
 		if !again || attempt >= c.retries || f.after > maxWait {
 			if kind == create && f.transient {
 				return fmt.Errorf("%w\n\nThe object may have been created anyway. Look for it in Google Ads, and import it if it is there, "+
 					"before applying again", f.err)
+			}
+			if kind == together && f.transient {
+				return fmt.Errorf("%w\n\nGoogle Ads may have made the changes anyway. Look for them there before sending them again", f.err)
 			}
 			return f.err
 		}
@@ -249,6 +255,45 @@ func (c *Client) mutate(ctx context.Context, kind callKind, customer, collection
 		return "", errors.New("the answer of Google Ads names no changed object")
 	}
 	return out.Results[0].ResourceName, nil
+}
+
+// MutateTogether sends changes to objects of several kinds in one request, each
+// named by its kind: {"campaignOperation": {"create": {…}}}. Google makes all of
+// them or none. A new object refers to another one of the same request by a
+// resource name with a negative ID, such as customers/1/campaigns/-2. The result
+// has the resource names, in the order of the operations.
+//
+// With validateOnly, Google checks the request and changes nothing. A read-only
+// client may do that too. There are no resource names then.
+func (c *Client) MutateTogether(ctx context.Context, customer string, operations []Object, validateOnly bool) ([]string, error) {
+	kind, request := together, Object{"mutateOperations": operations}
+	if validateOnly {
+		kind, request["validateOnly"] = read, true
+	}
+	unlock, err := c.lockWrites(ctx, customer)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	var out struct {
+		Responses []map[string]struct {
+			ResourceName string `json:"resourceName"`
+		} `json:"mutateOperationResponses"`
+	}
+	path := fmt.Sprintf("customers/%s/googleAds:mutate", customer)
+	if err := c.call(ctx, kind, http.MethodPost, path, request, &out); err != nil || validateOnly {
+		return nil, err
+	}
+	names := make([]string, 0, len(operations))
+	for _, response := range out.Responses {
+		for _, result := range response {
+			names = append(names, result.ResourceName)
+		}
+	}
+	if len(names) != len(operations) || slices.Contains(names, "") {
+		return nil, fmt.Errorf("the answer of Google Ads names %d changed objects, and %d were sent", len(names), len(operations))
+	}
+	return names, nil
 }
 
 func (c *Client) lockWrites(ctx context.Context, customer string) (func(), error) {
