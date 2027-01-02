@@ -17,8 +17,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -104,6 +107,8 @@ const (
 	// A create is repeated only when Google certainly refused it: after a 5xx or
 	// a network error it may have taken effect.
 	create
+	// The same for a request with several changes.
+	together
 )
 
 func (c *Client) call(ctx context.Context, kind callKind, method, path string, in, out any) error {
@@ -118,6 +123,9 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 		}
 	}
 	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		body, f := c.send(ctx, method, path, payload)
 		if f == nil {
 			if out == nil {
@@ -126,20 +134,20 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 			dec := json.NewDecoder(bytes.NewReader(body))
 			dec.UseNumber()
 			if err := dec.Decode(out); err != nil {
-				return fmt.Errorf("cannot decode the answer of Google Ads: %w", err)
+				return unsure(kind, fmt.Errorf("cannot decode the answer of Google Ads: %w", err))
 			}
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		again := f.refused || (f.transient && kind != create)
-		if !again || attempt >= c.retries || f.after > maxWait {
-			if kind == create && f.transient {
-				return fmt.Errorf("%w\n\nThe object may have been created anyway. Look for it in Google Ads, and import it if it is there, "+
-					"before applying again", f.err)
+		again := f.refused || (f.transient && kind != create && kind != together)
+		if ctx.Err() != nil || !again || attempt >= c.retries || f.after > maxWait {
+			err := f.err
+			if ctx.Err() != nil {
+				err = ctx.Err()
 			}
-			return f.err
+			if f.open {
+				return unsure(kind, err)
+			}
+			return err
 		}
 		delay := time.Duration(1<<attempt)*time.Second + rand.N(time.Second)
 		if err := c.wait(ctx, min(max(delay, f.after), maxWait)); err != nil {
@@ -148,7 +156,23 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 	}
 }
 
+// unsure adds to the error of a request that was sent, and may have taken effect,
+// what to do before sending it again.
+func unsure(kind callKind, err error) error {
+	switch kind {
+	case create:
+		return fmt.Errorf("%w\n\nThe object may have been created anyway. Look for it in Google Ads, and import it if it is there, "+
+			"before applying again", err)
+	case together:
+		return fmt.Errorf("%w\n\nGoogle Ads may have made the changes anyway. Look for them there before sending them again", err)
+	}
+	return err
+}
+
 func (c *Client) send(ctx context.Context, method, path string, payload []byte) ([]byte, *failure) {
+	// Without a connection, or without credentials for it, nothing was sent.
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+"/"+Version+"/"+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, &failure{err: err}
@@ -168,7 +192,10 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte) 
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return nil, transportFailure(err)
+		f := transportFailure(err)
+		refusal := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500
+		f.open = connected.Load() && !refusal
+		return nil, f
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		f := classify(resp.StatusCode, resp.Header, body)
@@ -246,9 +273,48 @@ func (c *Client) mutate(ctx context.Context, kind callKind, customer, collection
 		return "", err
 	}
 	if len(out.Results) != 1 || out.Results[0].ResourceName == "" {
-		return "", errors.New("the answer of Google Ads names no changed object")
+		return "", unsure(kind, errors.New("the answer of Google Ads names no changed object"))
 	}
 	return out.Results[0].ResourceName, nil
+}
+
+// MutateTogether sends changes to objects of several kinds in one request, each
+// named by its kind: {"campaignOperation": {"create": {…}}}. Google makes all of
+// them or none. A new object refers to another one of the same request by a
+// resource name with a negative ID, such as customers/1/campaigns/-2. The result
+// has the resource names, in the order of the operations.
+//
+// With validateOnly, Google checks the request and changes nothing. A read-only
+// client may do that too. There are no resource names then.
+func (c *Client) MutateTogether(ctx context.Context, customer string, operations []Object, validateOnly bool) ([]string, error) {
+	kind, request := together, Object{"mutateOperations": operations}
+	if validateOnly {
+		kind, request["validateOnly"] = read, true
+	}
+	unlock, err := c.lockWrites(ctx, customer)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	var out struct {
+		Responses []map[string]struct {
+			ResourceName string `json:"resourceName"`
+		} `json:"mutateOperationResponses"`
+	}
+	path := fmt.Sprintf("customers/%s/googleAds:mutate", customer)
+	if err := c.call(ctx, kind, http.MethodPost, path, request, &out); err != nil || validateOnly {
+		return nil, err
+	}
+	names := make([]string, 0, len(operations))
+	for _, response := range out.Responses {
+		for _, result := range response {
+			names = append(names, result.ResourceName)
+		}
+	}
+	if len(names) != len(operations) || slices.Contains(names, "") {
+		return nil, unsure(kind, fmt.Errorf("the answer of Google Ads names %d changed objects, and %d were sent", len(names), len(operations)))
+	}
+	return names, nil
 }
 
 func (c *Client) lockWrites(ctx context.Context, customer string) (func(), error) {

@@ -3,11 +3,14 @@
 package googleads
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 type reply struct {
@@ -78,6 +83,14 @@ func TestRetries(t *testing.T) {
 					_, err := c.Create(t.Context(), "1", "campaigns", Object{})
 					return err
 				},
+				"together": func(c *Client) error {
+					_, err := c.MutateTogether(t.Context(), "1", nil, false)
+					return err
+				},
+				"check": func(c *Client) error {
+					_, err := c.MutateTogether(t.Context(), "1", nil, true)
+					return err
+				},
 				"update": func(c *Client) error {
 					return c.Update(t.Context(), "customers/1/campaigns/2", Object{"name": "x"}, []string{"name"})
 				},
@@ -87,7 +100,7 @@ func TestRetries(t *testing.T) {
 				},
 			} {
 				want := tc.other
-				if kind == "create" {
+				if kind == "create" || kind == "together" {
 					want = tc.creates
 				}
 				c, n := scripted(t, Config{}, tc.first, good)
@@ -109,18 +122,158 @@ func TestRetries(t *testing.T) {
 	})
 }
 
-// TestAmbiguousCreate: after a 5xx the object may exist.
+// TestAmbiguousCreate: after a failure inside Google the object may exist.
 func TestAmbiguousCreate(t *testing.T) {
 	t.Parallel()
-	c, _ := scripted(t, Config{}, reply{status: 502})
-	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || !strings.Contains(err.Error(), "may have been created") {
-		t.Errorf("unexpected error: %v", err)
+	for _, r := range []reply{{status: 502}, {status: 400, body: failureBody("internalError.TRANSIENT_ERROR", "")}} {
+		c, _ := scripted(t, Config{}, r)
+		if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || !strings.Contains(err.Error(), "may have been created") {
+			t.Errorf("unexpected error: %v", err)
+		}
 	}
-	c, _ = scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
+	c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
 	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || strings.Contains(err.Error(), "may have been created") {
 		t.Errorf("unexpected error: %v", err)
 	}
+	for validateOnly, want := range map[bool]bool{false: true, true: false} {
+		c, _ = scripted(t, Config{}, reply{status: 502})
+		if _, err := c.MutateTogether(t.Context(), "1", nil, validateOnly); err == nil || strings.Contains(err.Error(), "may have made the changes") != want {
+			t.Errorf("validateOnly %v: unexpected error: %v", validateOnly, err)
+		}
+	}
 }
+
+// TestUnsureChange: a request that reached Google and has no readable answer may
+// have taken effect. One that was never sent, or changes nothing, has not.
+func TestUnsureChange(t *testing.T) {
+	t.Parallel()
+	const warning = "anyway. Look for "
+	calls := map[string]func(context.Context, *Client) error{
+		"create": func(ctx context.Context, c *Client) error {
+			_, err := c.Create(ctx, "1", "campaigns", Object{})
+			return err
+		},
+		"together": func(ctx context.Context, c *Client) error {
+			_, err := c.MutateTogether(ctx, "1", []Object{{}}, false)
+			return err
+		},
+		"update": func(ctx context.Context, c *Client) error {
+			return c.Update(ctx, "customers/1/campaigns/2", Object{}, nil)
+		},
+		"check": func(ctx context.Context, c *Client) error {
+			_, err := c.MutateTogether(ctx, "1", []Object{{}}, true)
+			return err
+		},
+	}
+	for name, call := range calls {
+		want := name == "create" || name == "together"
+		for answer, readable := range map[string]bool{`{"results":`: false, `{}`: true} {
+			c, _ := scripted(t, Config{}, reply{status: 200, body: answer})
+			err := call(t.Context(), c)
+			if name == "check" && readable {
+				if err != nil {
+					t.Errorf("%s, %s: %v", name, answer, err)
+				}
+				continue
+			}
+			if err == nil || strings.Contains(err.Error(), warning) != want {
+				t.Errorf("%s, %s: %v", name, answer, err)
+			}
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cancel()
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+		c, err := NewForTesting(t.Context(), Config{}, srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := call(ctx, c); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), warning) != want {
+			t.Errorf("%s, canceled after it was sent: %v", name, err)
+		}
+		if err := call(ctx, c); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), warning) {
+			t.Errorf("%s, canceled before: %v", name, err)
+		}
+	}
+}
+
+// TestUnsureTransport: what counts is whether the request left, not whether the
+// error is one that passes by itself.
+func TestUnsureTransport(t *testing.T) {
+	t.Parallel()
+	brokenAnswer := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			var b bytes.Buffer
+			z := gzip.NewWriter(&b)
+			_, _ = io.WriteString(z, ok)
+			_ = z.Close()
+			b.Bytes()[b.Len()-8] ^= 1 // the checksum
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(status)
+			_, _ = w.Write(b.Bytes())
+		}
+	}
+	abort := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+	signIn := func(f tokenFunc) *http.Client {
+		return &http.Client{Transport: &oauth2.Transport{Source: tokenSource{f}}}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	timeLimit := &net.OpError{Op: "dial", Err: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc // nil: nothing listens
+		client  *http.Client     // nil: one without authentication
+		want    bool
+	}{
+		{name: "unreadable answer", handler: brokenAnswer(200), want: true},
+		{name: "unreadable 5xx", handler: brokenAnswer(502), want: true},
+		{name: "unreadable refusal", handler: brokenAnswer(400)},
+		{name: "interrupted, HTTP/2", handler: abort, want: true},
+		{name: "no connection"},
+		{name: "no token in time", handler: abort, client: signIn(func() (*oauth2.Token, error) { return nil, timeLimit })},
+		// The last one: it ends the context of all.
+		{name: "canceled at the sign-in", handler: abort, client: signIn(func() (*oauth2.Token, error) {
+			cancel()
+			return nil, timeLimit
+		})},
+	} {
+		srv := httptest.NewUnstartedServer(tc.handler)
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		h := srv.Client()
+		if tc.client != nil {
+			h = tc.client
+		}
+		if tc.handler == nil {
+			srv.Close()
+		}
+		c := newClient(Config{}, h, srv.URL)
+		_, create := c.Create(ctx, "1", "campaigns", Object{})
+		if create == nil || strings.Contains(create.Error(), "may have been created anyway") != tc.want {
+			t.Errorf("%s, create: %v", tc.name, create)
+		}
+		if ctx.Err() != nil {
+			if !errors.Is(create, context.Canceled) {
+				t.Errorf("%s: %v", tc.name, create)
+			}
+			return
+		}
+		_, together := c.MutateTogether(ctx, "1", []Object{{}}, false)
+		if together == nil || strings.Contains(together.Error(), "may have made the changes anyway") != tc.want {
+			t.Errorf("%s, together: %v", tc.name, together)
+		}
+	}
+}
+
+type tokenFunc func() (*oauth2.Token, error)
+
+func (f tokenFunc) Token() (*oauth2.Token, error) { return f() }
 
 func TestErrorText(t *testing.T) {
 	t.Parallel()
@@ -175,7 +328,8 @@ func TestReadOnly(t *testing.T) {
 	_, create := c.Create(t.Context(), "1", "campaigns", Object{})
 	update := c.Update(t.Context(), "customers/1/campaigns/2", Object{}, []string{"name"})
 	remove := c.Remove(t.Context(), "customers/1/campaigns/2")
-	for _, err := range []error{create, update, remove} {
+	_, together := c.MutateTogether(t.Context(), "1", nil, false)
+	for _, err := range []error{create, update, remove, together} {
 		if !errors.Is(err, ErrReadOnly) {
 			t.Errorf("unexpected error: %v", err)
 		}
@@ -185,6 +339,9 @@ func TestReadOnly(t *testing.T) {
 	}
 	if _, err := c.Search(t.Context(), "1", "q"); err != nil {
 		t.Errorf("a read failed: %v", err)
+	}
+	if _, err := c.MutateTogether(t.Context(), "1", nil, true); err != nil {
+		t.Errorf("a check failed: %v", err)
 	}
 	if _, err := c.GenerateRecommendations(t.Context(), "1", Object{}); err != nil {
 		t.Errorf("a suggestion failed: %v", err)
@@ -215,6 +372,11 @@ func TestRequests(t *testing.T) {
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"2"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":search"):
 			_, _ = io.WriteString(w, `{"results":[{"campaign":{"id":"1","networkSettings":{"targetGoogleSearch":true}}}],"nextPageToken":"next"}`)
+		case strings.HasSuffix(r.URL.Path, "googleAds:mutate") && strings.Contains(string(body), "validateOnly"):
+			_, _ = io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "googleAds:mutate"):
+			_, _ = io.WriteString(w, `{"mutateOperationResponses":[{"campaignBudgetResult":{"resourceName":"customers/1/campaignBudgets/5"}},`+
+				`{"campaignResult":{"resourceName":"customers/1/campaigns/6"}}]}`)
 		case strings.HasSuffix(r.URL.Path, ":generate"):
 			_, _ = io.WriteString(w, `{"recommendations":[{"type":"KEYWORD","keywordRecommendation":{"keyword":{"text":"shoes"}}}]}`)
 		default:
@@ -239,6 +401,17 @@ func TestRequests(t *testing.T) {
 	if err := c.Remove(t.Context(), "customers/1/campaigns/2"); err != nil {
 		t.Error(err)
 	}
+	both := []Object{{"campaignBudgetOperation": Object{"create": Object{"name": "b"}}}, {"campaignOperation": Object{"create": Object{"name": "c"}}}}
+	names, err := c.MutateTogether(t.Context(), "1", both, false)
+	if err != nil || strings.Join(names, " ") != "customers/1/campaignBudgets/5 customers/1/campaigns/6" {
+		t.Errorf("unexpected names %v, error %v", names, err)
+	}
+	if names, err := c.MutateTogether(t.Context(), "1", both[:1], true); err != nil || names != nil {
+		t.Errorf("unexpected names %v, error %v", names, err)
+	}
+	if _, err := c.MutateTogether(t.Context(), "1", both[:1], false); err == nil || !strings.Contains(err.Error(), "names 2 changed objects, and 1 were sent") {
+		t.Errorf("unexpected error: %v", err)
+	}
 	ideas, err := c.GenerateRecommendations(t.Context(), "1", Object{"recommendationTypes": []string{"KEYWORD"}})
 	if err != nil || len(ideas) != 1 || ideas[0].Text("keyword_recommendation.keyword.text") != "shoes" {
 		t.Errorf("unexpected suggestions %v, error %v", ideas, err)
@@ -261,6 +434,9 @@ func TestRequests(t *testing.T) {
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"create":{"name":"x"}}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"update":{"name":"y","resourceName":"customers/1/campaigns/2"},"updateMask":"name,end_date_time"}]}`,
 		`POST /v26/customers/1/campaigns:mutate {"operations":[{"remove":"customers/1/campaigns/2"}]}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}},{"campaignOperation":{"create":{"name":"c"}}}]}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}}],"validateOnly":true}`,
+		`POST /v26/customers/1/googleAds:mutate {"mutateOperations":[{"campaignBudgetOperation":{"create":{"name":"b"}}}]}`,
 		`POST /v26/customers/1/recommendations:generate {"recommendationTypes":["KEYWORD"]}`,
 		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]}}`,
 		`POST /v26/customers/1:generateKeywordIdeas {"keywordSeed":{"keywords":["shoes"]},"pageToken":"more"}`,

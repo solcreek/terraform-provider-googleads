@@ -16,9 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   campaign before it exists.
 - `Client.GenerateKeywordIdeas` and `Client.GenerateKeywordHistoricalMetrics` in
   that package: keywords and their search volumes. They need Basic access.
+- `Client.MutateTogether` in that package: several changes in one request, all
+  of them or none, or only a check by Google that they would work.
 
 ### Changed
 
+- When a create is interrupted after it was sent, or Google's answer to it cannot be read,
+  the error says that the object may exist and to look for it before applying again.
+  It no longer says so when Google was never reached.
 - The error for a method that Explorer access does not cover says so, and where to
   apply for Basic access.
 
