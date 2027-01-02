@@ -17,9 +17,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -136,15 +138,16 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 			}
 			return nil
 		}
-		if ctx.Err() != nil {
-			return unsure(kind, ctx.Err())
-		}
 		again := f.refused || (f.transient && kind != create && kind != together)
-		if !again || attempt >= c.retries || f.after > maxWait {
-			if f.transient {
-				return unsure(kind, f.err)
+		if ctx.Err() != nil || !again || attempt >= c.retries || f.after > maxWait {
+			err := f.err
+			if ctx.Err() != nil {
+				err = ctx.Err()
 			}
-			return f.err
+			if f.open {
+				return unsure(kind, err)
+			}
+			return err
 		}
 		delay := time.Duration(1<<attempt)*time.Second + rand.N(time.Second)
 		if err := c.wait(ctx, min(max(delay, f.after), maxWait)); err != nil {
@@ -167,6 +170,9 @@ func unsure(kind callKind, err error) error {
 }
 
 func (c *Client) send(ctx context.Context, method, path string, payload []byte) ([]byte, *failure) {
+	// Without a connection, or without credentials for it, nothing was sent.
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
 	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+"/"+Version+"/"+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, &failure{err: err}
@@ -186,7 +192,10 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte) 
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return nil, transportFailure(err)
+		f := transportFailure(err)
+		refusal := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500
+		f.open = connected.Load() && !refusal
+		return nil, f
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		f := classify(resp.StatusCode, resp.Header, body)

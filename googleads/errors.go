@@ -114,7 +114,8 @@ const maxWait = time.Minute
 type failure struct {
 	err       error
 	refused   bool          // Google did nothing, so that even a create can be repeated
-	transient bool          // may pass by itself, and may have had an effect
+	transient bool          // may pass by itself
+	open      bool          // Google may have done what was asked
 	after     time.Duration // how long Google asks to wait
 }
 
@@ -212,9 +213,9 @@ func classify(status int, header http.Header, body []byte) failure {
 	case status == http.StatusTooManyRequests:
 		f.refused = true
 	case e.has("internalError.TRANSIENT_ERROR"):
-		f.transient = true
+		f.transient, f.open = true, true
 	case status >= 500 && status != http.StatusNotImplemented:
-		f.transient = true
+		f.transient, f.open = true, true
 	}
 	return f
 }

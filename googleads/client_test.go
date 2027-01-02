@@ -3,11 +3,14 @@
 package googleads
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 type reply struct {
@@ -117,14 +122,16 @@ func TestRetries(t *testing.T) {
 	})
 }
 
-// TestAmbiguousCreate: after a 5xx the object may exist.
+// TestAmbiguousCreate: after a failure inside Google the object may exist.
 func TestAmbiguousCreate(t *testing.T) {
 	t.Parallel()
-	c, _ := scripted(t, Config{}, reply{status: 502})
-	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || !strings.Contains(err.Error(), "may have been created") {
-		t.Errorf("unexpected error: %v", err)
+	for _, r := range []reply{{status: 502}, {status: 400, body: failureBody("internalError.TRANSIENT_ERROR", "")}} {
+		c, _ := scripted(t, Config{}, r)
+		if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || !strings.Contains(err.Error(), "may have been created") {
+			t.Errorf("unexpected error: %v", err)
+		}
 	}
-	c, _ = scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
+	c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody("fieldError.REQUIRED", "")})
 	if _, err := c.Create(t.Context(), "1", "campaigns", Object{}); err == nil || strings.Contains(err.Error(), "may have been created") {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -193,6 +200,80 @@ func TestUnsureChange(t *testing.T) {
 		}
 	}
 }
+
+// TestUnsureTransport: what counts is whether the request left, not whether the
+// error is one that passes by itself.
+func TestUnsureTransport(t *testing.T) {
+	t.Parallel()
+	brokenAnswer := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			var b bytes.Buffer
+			z := gzip.NewWriter(&b)
+			_, _ = io.WriteString(z, ok)
+			_ = z.Close()
+			b.Bytes()[b.Len()-8] ^= 1 // the checksum
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(status)
+			_, _ = w.Write(b.Bytes())
+		}
+	}
+	abort := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+	signIn := func(f tokenFunc) *http.Client {
+		return &http.Client{Transport: &oauth2.Transport{Source: tokenSource{f}}}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	timeLimit := &net.OpError{Op: "dial", Err: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc // nil: nothing listens
+		client  *http.Client     // nil: one without authentication
+		want    bool
+	}{
+		{name: "unreadable answer", handler: brokenAnswer(200), want: true},
+		{name: "unreadable 5xx", handler: brokenAnswer(502), want: true},
+		{name: "unreadable refusal", handler: brokenAnswer(400)},
+		{name: "interrupted, HTTP/2", handler: abort, want: true},
+		{name: "no connection"},
+		{name: "no token in time", handler: abort, client: signIn(func() (*oauth2.Token, error) { return nil, timeLimit })},
+		// The last one: it ends the context of all.
+		{name: "canceled at the sign-in", handler: abort, client: signIn(func() (*oauth2.Token, error) {
+			cancel()
+			return nil, timeLimit
+		})},
+	} {
+		srv := httptest.NewUnstartedServer(tc.handler)
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		h := srv.Client()
+		if tc.client != nil {
+			h = tc.client
+		}
+		if tc.handler == nil {
+			srv.Close()
+		}
+		c := newClient(Config{}, h, srv.URL)
+		_, create := c.Create(ctx, "1", "campaigns", Object{})
+		if create == nil || strings.Contains(create.Error(), "may have been created anyway") != tc.want {
+			t.Errorf("%s, create: %v", tc.name, create)
+		}
+		if ctx.Err() != nil {
+			if !errors.Is(create, context.Canceled) {
+				t.Errorf("%s: %v", tc.name, create)
+			}
+			return
+		}
+		_, together := c.MutateTogether(ctx, "1", []Object{{}}, false)
+		if together == nil || strings.Contains(together.Error(), "may have made the changes anyway") != tc.want {
+			t.Errorf("%s, together: %v", tc.name, together)
+		}
+	}
+}
+
+type tokenFunc func() (*oauth2.Token, error)
+
+func (f tokenFunc) Token() (*oauth2.Token, error) { return f() }
 
 func TestErrorText(t *testing.T) {
 	t.Parallel()
