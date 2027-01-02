@@ -136,6 +136,64 @@ func TestAmbiguousCreate(t *testing.T) {
 	}
 }
 
+// TestUnsureChange: a request that reached Google and has no readable answer may
+// have taken effect. One that was never sent, or changes nothing, has not.
+func TestUnsureChange(t *testing.T) {
+	t.Parallel()
+	const warning = "anyway. Look for "
+	calls := map[string]func(context.Context, *Client) error{
+		"create": func(ctx context.Context, c *Client) error {
+			_, err := c.Create(ctx, "1", "campaigns", Object{})
+			return err
+		},
+		"together": func(ctx context.Context, c *Client) error {
+			_, err := c.MutateTogether(ctx, "1", []Object{{}}, false)
+			return err
+		},
+		"update": func(ctx context.Context, c *Client) error {
+			return c.Update(ctx, "customers/1/campaigns/2", Object{}, nil)
+		},
+		"check": func(ctx context.Context, c *Client) error {
+			_, err := c.MutateTogether(ctx, "1", []Object{{}}, true)
+			return err
+		},
+	}
+	for name, call := range calls {
+		want := name == "create" || name == "together"
+		for answer, readable := range map[string]bool{`{"results":`: false, `{}`: true} {
+			c, _ := scripted(t, Config{}, reply{status: 200, body: answer})
+			err := call(t.Context(), c)
+			if name == "check" && readable {
+				if err != nil {
+					t.Errorf("%s, %s: %v", name, answer, err)
+				}
+				continue
+			}
+			if err == nil || strings.Contains(err.Error(), warning) != want {
+				t.Errorf("%s, %s: %v", name, answer, err)
+			}
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			cancel()
+			<-r.Context().Done()
+		}))
+		t.Cleanup(srv.Close)
+		c, err := NewForTesting(t.Context(), Config{}, srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := call(ctx, c); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), warning) != want {
+			t.Errorf("%s, canceled after it was sent: %v", name, err)
+		}
+		if err := call(ctx, c); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), warning) {
+			t.Errorf("%s, canceled before: %v", name, err)
+		}
+	}
+}
+
 func TestErrorText(t *testing.T) {
 	t.Parallel()
 	c, _ := scripted(t, Config{}, reply{status: 400, body: failureBody("policyFindingError.POLICY_FINDING",

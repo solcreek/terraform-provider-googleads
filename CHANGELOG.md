@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- When a create is interrupted after it was sent, or Google's answer to it cannot be read,
+  the error says that the object may exist and to look for it before applying again.
 - The error for a method that Explorer access does not cover says so, and where to
   apply for Basic access.
 

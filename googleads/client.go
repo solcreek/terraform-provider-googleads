@@ -121,6 +121,9 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 		}
 	}
 	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		body, f := c.send(ctx, method, path, payload)
 		if f == nil {
 			if out == nil {
@@ -129,21 +132,17 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 			dec := json.NewDecoder(bytes.NewReader(body))
 			dec.UseNumber()
 			if err := dec.Decode(out); err != nil {
-				return fmt.Errorf("cannot decode the answer of Google Ads: %w", err)
+				return unsure(kind, fmt.Errorf("cannot decode the answer of Google Ads: %w", err))
 			}
 			return nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return unsure(kind, ctx.Err())
 		}
 		again := f.refused || (f.transient && kind != create && kind != together)
 		if !again || attempt >= c.retries || f.after > maxWait {
-			if kind == create && f.transient {
-				return fmt.Errorf("%w\n\nThe object may have been created anyway. Look for it in Google Ads, and import it if it is there, "+
-					"before applying again", f.err)
-			}
-			if kind == together && f.transient {
-				return fmt.Errorf("%w\n\nGoogle Ads may have made the changes anyway. Look for them there before sending them again", f.err)
+			if f.transient {
+				return unsure(kind, f.err)
 			}
 			return f.err
 		}
@@ -152,6 +151,19 @@ func (c *Client) call(ctx context.Context, kind callKind, method, path string, i
 			return err
 		}
 	}
+}
+
+// unsure adds to the error of a request that was sent, and may have taken effect,
+// what to do before sending it again.
+func unsure(kind callKind, err error) error {
+	switch kind {
+	case create:
+		return fmt.Errorf("%w\n\nThe object may have been created anyway. Look for it in Google Ads, and import it if it is there, "+
+			"before applying again", err)
+	case together:
+		return fmt.Errorf("%w\n\nGoogle Ads may have made the changes anyway. Look for them there before sending them again", err)
+	}
+	return err
 }
 
 func (c *Client) send(ctx context.Context, method, path string, payload []byte) ([]byte, *failure) {
@@ -252,7 +264,7 @@ func (c *Client) mutate(ctx context.Context, kind callKind, customer, collection
 		return "", err
 	}
 	if len(out.Results) != 1 || out.Results[0].ResourceName == "" {
-		return "", errors.New("the answer of Google Ads names no changed object")
+		return "", unsure(kind, errors.New("the answer of Google Ads names no changed object"))
 	}
 	return out.Results[0].ResourceName, nil
 }
@@ -291,7 +303,7 @@ func (c *Client) MutateTogether(ctx context.Context, customer string, operations
 		}
 	}
 	if len(names) != len(operations) || slices.Contains(names, "") {
-		return nil, fmt.Errorf("the answer of Google Ads names %d changed objects, and %d were sent", len(names), len(operations))
+		return nil, unsure(kind, fmt.Errorf("the answer of Google Ads names %d changed objects, and %d were sent", len(names), len(operations)))
 	}
 	return names, nil
 }
